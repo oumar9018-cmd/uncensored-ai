@@ -13,6 +13,7 @@ const SERVER_STORAGE = "uncensored_server_url";
 const CHATS_STORAGE = "uncensored_chats";
 const THEME_STORAGE = "uncensored_theme";
 const CURRENT_STORAGE = "uncensored_current_chat";
+const THINKING_STORAGE = "uncensored_thinking";
 
 const $ = (id) => document.getElementById(id);
 const chatScroll = $("chatScroll");
@@ -93,6 +94,32 @@ function refreshSettingsUI() {
   $("keyDot").hidden = !isReady();
 }
 refreshSettingsUI();
+
+/* ---------------- thinking toggle ----------------
+   Default OFF = fast. Qwen3 honours /no_think and /think appended to the
+   last user message (see apiMessages). The suffix is never shown in the
+   UI bubble and never saved into chat history. */
+let thinkingOn = lsGet(THINKING_STORAGE, "off") === "on";
+function refreshThinkToggle() {
+  const btn = $("thinkToggle");
+  btn.setAttribute("aria-pressed", thinkingOn ? "true" : "false");
+  $("thinkState").textContent = thinkingOn ? "On" : "Off";
+  $("thinkHint").textContent = thinkingOn
+    ? "Model thinks first · slower, deeper"
+    : "Fast replies";
+}
+$("thinkToggle").addEventListener("click", () => {
+  thinkingOn = !thinkingOn;
+  lsSet(THINKING_STORAGE, thinkingOn ? "on" : "off");
+  refreshThinkToggle();
+  toast(thinkingOn
+    ? "Thinking ON — replies will be slower but deeper."
+    : "Thinking OFF — fast replies.");
+  /* re-render so saved replies show/hide their thinking section to match;
+     skip mid-generation, the streaming row would be wiped */
+  if (!generating) renderMessages();
+});
+refreshThinkToggle();
 
 /* ---------------- theme ---------------- */
 $("themeBtn").addEventListener("click", () => {
@@ -316,6 +343,49 @@ function renderMarkdown(text) {
   return html || "<p></p>";
 }
 
+/* ---------------- thinking blocks ----------------
+   Qwen3 replies can start with <think>...</think> before the answer.
+   Split that out so it can be hidden (Thinking OFF) or shown in a
+   collapsible section (Thinking ON). Handles a still-streaming reply
+   where the closing tag has not arrived yet. */
+function splitThink(content) {
+  let text = String(content || "");
+  const thinks = [];
+  text = text.replace(/<think>([\s\S]*?)<\/think>/g, (_, inner) => {
+    if (inner.trim()) thinks.push(inner.trim());
+    return "";
+  });
+  let thinkingOpen = false;
+  const openAt = text.indexOf("<think>");
+  if (openAt !== -1) {
+    const inner = text.slice(openAt + "<think>".length);
+    if (inner.trim()) thinks.push(inner.trim());
+    text = text.slice(0, openAt);
+    thinkingOpen = true;
+  }
+  return { think: thinks.join("\n\n"), answer: text.replace(/^\s+/, ""), thinkingOpen };
+}
+
+/* HTML for an assistant reply, honouring the Thinking toggle.
+   While streaming, the thinking section stays open so progress is visible;
+   in a saved message it is a closed <details> the user can expand. */
+function renderAssistantHtml(content, streaming) {
+  const { think, answer } = splitThink(content);
+  let html = "";
+  if (thinkingOn && think) {
+    html += '<details class="think-box"' + (streaming ? " open" : "") + ">" +
+      "<summary>Thinking</summary>" +
+      '<div class="think-body md">' + renderMarkdown(think) + "</div></details>";
+  }
+  if (answer.trim()) {
+    html += renderMarkdown(answer);
+  } else if (streaming && think) {
+    /* model is still thinking, no answer yet — say so instead of a blank */
+    html += '<div class="think-waiting">Thinking…</div>';
+  }
+  return html;
+}
+
 /* ---------------- chats state ---------------- */
 let chats = [];
 try { chats = JSON.parse(lsGet(CHATS_STORAGE, "[]")) || []; } catch { chats = []; }
@@ -460,7 +530,7 @@ function messageEl(msg, idx, isLast) {
     name.textContent = "Uncensored AI";
     const content = document.createElement("div");
     content.className = "msg-content md";
-    content.innerHTML = renderMarkdown(msg.content);
+    content.innerHTML = renderAssistantHtml(msg.content, false);
     const actions = document.createElement("div");
     actions.className = "msg-actions";
     actions.innerHTML =
@@ -615,7 +685,21 @@ function friendlyError(status, bodyText, custom) {
 }
 
 function apiMessages() {
-  return currentMessages().slice(-20).map((m) => ({ role: m.role, content: m.content }));
+  const msgs = currentMessages().slice(-20);
+  let lastUser = -1;
+  msgs.forEach((m, i) => { if (m.role === "user") lastUser = i; });
+  return msgs.map((m, i) => {
+    if (m.role === "assistant") {
+      /* never send old thinking back — it wastes context */
+      return { role: m.role, content: splitThink(m.content).answer || m.content };
+    }
+    if (i === lastUser) {
+      /* Qwen3 switch: /no_think = fast, /think = think first.
+         Harmless on models that ignore it (e.g. Malibu). */
+      return { role: m.role, content: m.content + (thinkingOn ? " /think" : " /no_think") };
+    }
+    return { role: m.role, content: m.content };
+  });
 }
 async function callApi(stream, signal) {
   const cfg = getApiConfig();
@@ -640,7 +724,7 @@ async function streamReply(contentEl, signal, onDelta) {
   let rafPending = false;
   const paint = () => {
     rafPending = false;
-    contentEl.innerHTML = renderMarkdown(full);
+    contentEl.innerHTML = renderAssistantHtml(full, true);
     contentEl.classList.add("stream-cursor");
     scrollToBottom(false);
   };
@@ -706,6 +790,8 @@ async function generate() {
       reply = await plainReply(abortController.signal);
     }
     if (!reply.trim()) reply = "(The model sent an empty reply. Try again.)";
+    else if (!splitThink(reply).answer.trim())
+      reply += "\n\n(The model only thought and sent no answer. Try again.)";
     currentChat().messages.push({ role: "assistant", content: reply, ts: Date.now() });
     touchChat();
     row.remove();
@@ -714,7 +800,10 @@ async function generate() {
     row.remove();
     if (err && err.name === "AbortError") {
       if (partialRaw.trim()) {
-        currentChat().messages.push({ role: "assistant", content: partialRaw, ts: Date.now() });
+        const kept = splitThink(partialRaw).answer.trim()
+          ? partialRaw
+          : partialRaw + "\n\n(Stopped while the model was thinking.)";
+        currentChat().messages.push({ role: "assistant", content: kept, ts: Date.now() });
         touchChat();
         renderMessages();
       }
@@ -778,7 +867,11 @@ messagesEl.addEventListener("click", async (e) => {
   const msg = currentMessages()[idx];
   if (!msg) return;
   if (action === "copy") {
-    if (await copyText(msg.content)) flashCopied(btn);
+    /* copy the answer only, without any <think> block */
+    const text = msg.role === "assistant"
+      ? (splitThink(msg.content).answer || msg.content)
+      : msg.content;
+    if (await copyText(text)) flashCopied(btn);
     else toast("Copy failed.");
   } else if (action === "regen") {
     if (generating) return;
