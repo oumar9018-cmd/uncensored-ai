@@ -1,9 +1,14 @@
 "use strict";
 
-/* ---- config: change these three lines to switch provider/model ---- */
-const API_BASE = "https://uncensored-proxy.telepop.workers.dev/v1";
-const MODEL = "glm-5.3-flash-uncensored";
+/* ---- config ----
+   Default (no Server URL in Settings): Malibu via proxy, key required.
+   With a Server URL (user's own Kaggle tunnel): that server + Qwen model,
+   API key optional. */
+const DEFAULT_API_BASE = "https://uncensored-proxy.telepop.workers.dev/v1";
+const DEFAULT_MODEL = "glm-5.3-flash-uncensored";
+const CUSTOM_MODEL = "qwen3-8b-uncensored";
 const KEY_STORAGE = "malibu_api_key";
+const SERVER_STORAGE = "uncensored_server_url";
 /* ------------------------------------------------------------------ */
 const CHATS_STORAGE = "uncensored_chats";
 const THEME_STORAGE = "uncensored_theme";
@@ -17,9 +22,6 @@ const input = $("input");
 const sendBtn = $("sendBtn");
 const stopBtn = $("stopBtn");
 const scrollBottomBtn = $("scrollBottomBtn");
-
-$("modelPill").textContent = MODEL;
-$("modelNote").textContent = MODEL;
 
 /* ---------------- icons ---------------- */
 const ICON = {
@@ -43,9 +45,54 @@ function lsSet(key, value) {
   } catch { /* private mode — just won't persist */ }
 }
 function getKey() { return lsGet(KEY_STORAGE, ""); }
-function setKey(value) { lsSet(KEY_STORAGE, value || null); refreshKeyUI(); }
-function refreshKeyUI() { $("keyDot").hidden = !getKey(); }
-refreshKeyUI();
+function getServerUrl() { return lsGet(SERVER_STORAGE, "").trim(); }
+
+/* Turn whatever the user pasted into an OpenAI-style base ending in /v1.
+   Handles a missing scheme, trailing slashes, and a pasted ".../v1". */
+function normalizeServerBase(raw) {
+  let url = String(raw || "").trim().replace(/\/+$/, "");
+  if (!url) return "";
+  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+  if (!/\/v1$/i.test(url)) url += "/v1";
+  return url;
+}
+function isValidServerUrl(raw) {
+  try {
+    const parsed = new URL(normalizeServerBase(raw));
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && !!parsed.hostname;
+  } catch { return false; }
+}
+
+/* Which backend the next message will use. */
+function getApiConfig() {
+  const server = getServerUrl();
+  if (server) {
+    return { custom: true, base: normalizeServerBase(server), model: CUSTOM_MODEL, key: getKey() };
+  }
+  return { custom: false, base: DEFAULT_API_BASE, model: DEFAULT_MODEL, key: getKey() };
+}
+/* Ready to chat: own server needs no key; Malibu does. */
+function isReady() {
+  const cfg = getApiConfig();
+  return cfg.custom || !!cfg.key;
+}
+function refreshSettingsUI() {
+  const cfg = getApiConfig();
+  const label = cfg.custom
+    ? "Qwen3 8B Uncensored · your Kaggle server"
+    : DEFAULT_MODEL + " · Malibu";
+  $("modelPill").textContent = label;
+  $("modelPill").title = cfg.custom ? cfg.base : "Model";
+  $("modelNote").textContent = label;
+  $("modeNote").textContent = cfg.custom
+    ? "Runs on your Kaggle server"
+    : "Your key stays in your browser";
+  $("emptyNote").textContent = cfg.custom
+    ? "No filters. No refusals. Running on your Kaggle server."
+    : "No filters. No refusals. Your key stays in your browser.";
+  $("keyDot").hidden = !isReady();
+}
+refreshSettingsUI();
 
 /* ---------------- theme ---------------- */
 $("themeBtn").addEventListener("click", () => {
@@ -476,14 +523,23 @@ scrollBottomBtn.addEventListener("click", () => {
 
 /* ---------------- settings modal ---------------- */
 const modal = $("settingsModal");
+const serverInput = $("serverInput");
 const keyInput = $("keyInput");
 const keyStatus = $("keyStatus");
 function openSettings(message) {
+  serverInput.value = getServerUrl();
   keyInput.value = getKey();
-  keyStatus.textContent = message || (getKey() ? "A key is saved on this device." : "");
-  keyStatus.className = "key-status" + (message ? " bad" : getKey() ? " ok" : "");
+  const saved = getServerUrl()
+    ? "Your Kaggle server is saved on this device."
+    : getKey() ? "A key is saved on this device." : "";
+  keyStatus.textContent = message || saved;
+  keyStatus.className = "key-status" + (message ? " bad" : saved ? " ok" : "");
   modal.hidden = false;
-  setTimeout(() => keyInput.focus(), 60);
+  setTimeout(() => {
+    serverInput.focus();
+    try { serverInput.setSelectionRange(0, 0); } catch { /* older browsers */ }
+    serverInput.scrollLeft = 0;
+  }, 60);
 }
 function closeSettings() { modal.hidden = true; }
 $("settingsBtn").addEventListener("click", () => openSettings());
@@ -493,31 +549,55 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { closeSettings(); closeSidebar(); }
 });
 $("saveKeyBtn").addEventListener("click", () => {
-  const value = keyInput.value.trim();
-  if (!value) {
-    keyStatus.textContent = "Paste your key first.";
+  const server = serverInput.value.trim().replace(/\/+$/, "");
+  const key = keyInput.value.trim();
+  if (server && !isValidServerUrl(server)) {
+    keyStatus.textContent = "That Server URL does not look right. Paste the full https://xxxx.trycloudflare.com link from Kaggle.";
     keyStatus.className = "key-status bad";
     return;
   }
-  if (!value.startsWith("mp_")) {
+  if (!server && !key) {
+    keyStatus.textContent = "Add your Server URL, or paste a Malibu API key.";
+    keyStatus.className = "key-status bad";
+    return;
+  }
+  lsSet(SERVER_STORAGE, server || null);
+  lsSet(KEY_STORAGE, key || null);
+  refreshSettingsUI();
+  if (server) {
+    keyStatus.textContent = "Saved. Chat now uses your Kaggle server (Qwen3 8B Uncensored).";
+    keyStatus.className = "key-status ok";
+  } else if (!key.startsWith("mp_")) {
     keyStatus.textContent = "That does not look like a Malibu key (it should start with mp_). Saved anyway — check it if chat fails.";
     keyStatus.className = "key-status bad";
   } else {
     keyStatus.textContent = "Key saved on this device.";
     keyStatus.className = "key-status ok";
   }
-  setKey(value);
-  setTimeout(closeSettings, 650);
+  setTimeout(closeSettings, 900);
 });
 $("removeKeyBtn").addEventListener("click", () => {
-  setKey("");
+  lsSet(SERVER_STORAGE, null);
+  lsSet(KEY_STORAGE, null);
+  serverInput.value = "";
   keyInput.value = "";
-  keyStatus.textContent = "Key removed from this device.";
+  refreshSettingsUI();
+  keyStatus.textContent = "Server URL and key removed from this device.";
   keyStatus.className = "key-status";
 });
 
 /* ---------------- API ---------------- */
-function friendlyError(status, bodyText) {
+function friendlyError(status, bodyText, custom) {
+  if (custom) {
+    if (status === 401 || status === 403)
+      return "Your server rejected the API key. Open settings (top right) and check the key — or clear it if your server does not need one.";
+    if (status === 429)
+      return "Your server is busy right now. Wait a bit and try again.";
+    if (status === 404)
+      return "Your server answered, but the chat address was not found. Check the Server URL in settings (top right) — paste the fresh tunnel link from Kaggle.";
+    if (status >= 500)
+      return "Your Kaggle server had a problem. Check the notebook is still running, then try again.";
+  }
   if (status === 401 || status === 403)
     return "Your API key was rejected. Open settings (top right) and check the key.";
   if (status === 429)
@@ -538,13 +618,13 @@ function apiMessages() {
   return currentMessages().slice(-20).map((m) => ({ role: m.role, content: m.content }));
 }
 async function callApi(stream, signal) {
-  return fetch(API_BASE + "/chat/completions", {
+  const cfg = getApiConfig();
+  const headers = { "Content-Type": "application/json" };
+  if (cfg.key) headers["Authorization"] = "Bearer " + cfg.key;
+  return fetch(cfg.base + "/chat/completions", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": "Bearer " + getKey(),
-    },
-    body: JSON.stringify({ model: MODEL, messages: apiMessages(), stream: !!stream }),
+    headers,
+    body: JSON.stringify({ model: cfg.model, messages: apiMessages(), stream: !!stream }),
     signal,
   });
 }
@@ -618,6 +698,9 @@ async function generate() {
       reply = await streamReply(contentEl, abortController.signal, (full) => { partialRaw = full; });
     } catch (err) {
       if (err && err.name === "AbortError") throw err;
+      /* network failure (server down / wrong URL / CORS): retrying the same
+         address without streaming will fail the same way — report at once */
+      if (err && err.name === "TypeError") throw err;
       if (err && (err.status === 401 || err.status === 403 || err.status === 429)) throw err;
       contentEl.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
       reply = await plainReply(abortController.signal);
@@ -637,9 +720,12 @@ async function generate() {
       }
       toast("Stopped.");
     } else {
+      const custom = getApiConfig().custom;
       const msg = err && typeof err.status === "number" && err.status > 0
-        ? friendlyError(err.status, err.body || "")
-        : "Could not reach the API. Check your internet connection and try again.";
+        ? friendlyError(err.status, err.body || "", custom)
+        : custom
+          ? "Could not reach your server. Check Kaggle notebook is running and Server URL is correct."
+          : "Could not reach the API. Check your internet connection and try again.";
       const errRow = addTransientRow("error");
       errRow.querySelector(".msg-content").innerHTML = renderMarkdown(msg);
       errRow.querySelector(".msg-actions").innerHTML =
@@ -659,8 +745,8 @@ async function generate() {
 function send(text) {
   const prompt = text.trim();
   if (!prompt || generating) return;
-  if (!getKey()) {
-    openSettings("Add your Malibu API key first, then send again.");
+  if (!isReady()) {
+    openSettings("Add your Server URL (or a Malibu API key) first, then send again.");
     return;
   }
   const chat = ensureChat(prompt);
@@ -738,7 +824,7 @@ function startEdit(idx) {
   save.addEventListener("click", () => {
     const text = ta.value.trim();
     if (!text) { toast("Message is empty."); return; }
-    if (!getKey()) { openSettings("Add your Malibu API key first."); return; }
+    if (!isReady()) { openSettings("Add your Server URL (or a Malibu API key) first."); return; }
     const chat = currentChat();
     chat.messages = chat.messages.slice(0, idx);
     chat.messages.push({ role: "user", content: text, ts: Date.now() });
@@ -767,7 +853,7 @@ input.addEventListener("keydown", (e) => {
 function submit() {
   const text = input.value;
   if (!text.trim() || generating) return;
-  if (!getKey()) { send(text); return; } // opens settings, keeps the text
+  if (!isReady()) { send(text); return; } // opens settings, keeps the text
   input.value = "";
   autoGrow();
   updateSendState();
@@ -805,6 +891,6 @@ if (savedCurrent && chats.some((c) => c.id === savedCurrent)) currentId = savedC
 renderChatList();
 renderMessages();
 updateSendState();
-if (!getKey()) {
-  setTimeout(() => toast("Tap the gear (top right) to add your free API key."), 700);
+if (!isReady()) {
+  setTimeout(() => toast("Tap the gear (top right) to add your Kaggle Server URL."), 700);
 }
