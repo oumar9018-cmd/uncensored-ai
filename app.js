@@ -9,12 +9,14 @@ const DEFAULT_MODEL = "glm-5.3-flash-uncensored";
 const CUSTOM_MODEL = "qwen3-8b-uncensored";
 const KEY_STORAGE = "malibu_api_key";
 const SERVER_STORAGE = "uncensored_server_url";
-/* Own-server (Kaggle tunnel) replies are plain, non-streaming requests:
-   SSE through a trycloudflare quick tunnel can sit buffered / get cut
-   while the server still finishes with 200, and the phone then only
-   sees a dead connection. A plain request either arrives whole or
-   fails cleanly. Generation on a T4 is slow, so allow a full 3 min. */
-const CUSTOM_TIMEOUT_MS = 180000;
+/* Own-server (Kaggle tunnel) replies stream through the proxy above:
+   the proxy forwards to the tunnel named in X-Upstream-Base, and SSE
+   tokens keep bytes flowing so a long generation never sits silent
+   long enough to hit the tunnel's ~125s patience (HTTP 524) or a
+   total-reply timeout. There is NO total timeout while tokens flow —
+   only an idle timeout if no bytes arrive for 60s. If streaming
+   fails before the first token, one plain (non-stream) retry runs. */
+const STREAM_IDLE_TIMEOUT_MS = 60000;
 const PLAIN_TIMEOUT_MS = 120000;
 /* ------------------------------------------------------------------ */
 const CHATS_STORAGE = "uncensored_chats";
@@ -80,7 +82,10 @@ function getApiConfig() {
     /* Never send a saved Malibu (mp_...) key to the user's own server:
        it needs no key, and the key would only leak into tunnel logs. */
     const key = getKey();
-    return { custom: true, base: normalizeServerBase(server), model: CUSTOM_MODEL,
+    /* Requests go to the proxy; the tunnel travels in X-Upstream-Base
+       (origin only — the proxy appends /v1/chat/completions itself). */
+    const upstream = normalizeServerBase(server).replace(/\/v1$/i, "");
+    return { custom: true, base: DEFAULT_API_BASE, upstream, model: CUSTOM_MODEL,
              key: key && !key.startsWith("mp_") ? key : "" };
   }
   return { custom: false, base: DEFAULT_API_BASE, model: DEFAULT_MODEL, key: getKey() };
@@ -96,7 +101,7 @@ function refreshSettingsUI() {
     ? "Qwen3 8B Uncensored · your Kaggle server"
     : DEFAULT_MODEL + " · Malibu";
   $("modelPill").textContent = label;
-  $("modelPill").title = cfg.custom ? cfg.base : "Model";
+  $("modelPill").title = cfg.custom ? cfg.upstream : "Model";
   $("modelNote").textContent = label;
   $("modeNote").textContent = cfg.custom
     ? "Runs on your Kaggle server"
@@ -730,6 +735,7 @@ function networkError(err) {
 async function callApi(stream, signal) {
   const cfg = getApiConfig();
   const headers = { "Content-Type": "application/json" };
+  if (cfg.custom && cfg.upstream) headers["X-Upstream-Base"] = cfg.upstream;
   if (cfg.key) headers["Authorization"] = "Bearer " + cfg.key;
   try {
     return await fetch(cfg.base + "/chat/completions", {
@@ -767,51 +773,82 @@ async function withTimeout(outerSignal, timeoutMs, fn) {
 }
 
 async function streamReply(contentEl, signal, onDelta) {
-  const res = await callApi(true, signal);
-  if (!res.ok) throw { kind: "http", status: res.status, body: await res.text().catch(() => "") };
-  if (!res.body || !res.body.getReader) throw { kind: "bad-response", status: res.status };
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let full = "";
-  let rafPending = false;
-  const paint = () => {
-    rafPending = false;
-    contentEl.innerHTML = renderAssistantHtml(full, true);
-    contentEl.classList.add("stream-cursor");
-    scrollToBottom(false);
+  /* Idle timeout, not a total timeout: abort only if no bytes arrive
+     for STREAM_IDLE_TIMEOUT_MS. The timer starts with the request (so
+     a server that never sends the first token also trips it) and is
+     reset on every chunk. The user's Stop (outer signal) still aborts
+     immediately and stays a plain AbortError. */
+  const controller = new AbortController();
+  let idleTimedOut = false;
+  let idleTimer = null;
+  const armIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { idleTimedOut = true; controller.abort(); },
+                           STREAM_IDLE_TIMEOUT_MS);
   };
-  for (;;) {
-    let chunk;
-    try {
-      chunk = await reader.read();
-    } catch (err) {
-      if (err && err.name === "AbortError") throw err;
-      throw networkError(err);
-    }
-    const { done, value } = chunk;
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const data = trimmed.slice(5).trim();
-      if (data === "[DONE]") continue;
-      try {
-        const json = JSON.parse(data);
-        const delta = (json.choices && json.choices[0] && json.choices[0].delta && json.choices[0].delta.content) || "";
-        if (delta) {
-          full += delta;
-          if (onDelta) onDelta(full);
-          if (!rafPending) { rafPending = true; requestAnimationFrame(paint); }
-        }
-      } catch { /* partial JSON line — ignore */ }
-    }
+  const onOuterAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", onOuterAbort, { once: true });
   }
-  contentEl.classList.remove("stream-cursor");
-  return full;
+  let full = "";
+  try {
+    armIdleTimer();
+    const res = await callApi(true, controller.signal);
+    if (!res.ok) throw { kind: "http", status: res.status, body: await res.text().catch(() => "") };
+    if (!res.body || !res.body.getReader) throw { kind: "bad-response", status: res.status };
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let rafPending = false;
+    const paint = () => {
+      rafPending = false;
+      contentEl.innerHTML = renderAssistantHtml(full, true);
+      contentEl.classList.add("stream-cursor");
+      scrollToBottom(false);
+    };
+    for (;;) {
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (err) {
+        if (idleTimedOut) throw { kind: "idle-timeout", seconds: Math.round(STREAM_IDLE_TIMEOUT_MS / 1000) };
+        if (err && err.name === "AbortError") throw err;
+        throw networkError(err);
+      }
+      const { done, value } = chunk;
+      if (done) break;
+      armIdleTimer(); /* bytes are flowing — long replies may run as long as they need */
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const data = trimmed.slice(5).trim();
+        if (data === "[DONE]") continue;
+        try {
+          const json = JSON.parse(data);
+          const delta = (json.choices && json.choices[0] && json.choices[0].delta && json.choices[0].delta.content) || "";
+          if (delta) {
+            full += delta;
+            if (onDelta) onDelta(full);
+            if (!rafPending) { rafPending = true; requestAnimationFrame(paint); }
+          }
+        } catch { /* partial JSON line — ignore */ }
+      }
+    }
+    contentEl.classList.remove("stream-cursor");
+    return full;
+  } catch (err) {
+    contentEl.classList.remove("stream-cursor");
+    if (idleTimedOut && !(err && err.kind === "idle-timeout"))
+      throw { kind: "idle-timeout", seconds: Math.round(STREAM_IDLE_TIMEOUT_MS / 1000) };
+    throw err;
+  } finally {
+    clearTimeout(idleTimer);
+    if (signal) signal.removeEventListener("abort", onOuterAbort);
+  }
 }
 
 async function plainReply(signal, timeoutMs) {
@@ -852,8 +889,9 @@ async function generate() {
   showWaiting();
   scrollToBottom(true);
 
-  /* Own-server replies arrive all at once and can take a minute on a T4.
-     A counting wait note proves the page is alive, not stuck. */
+  /* The first token from a T4 can take a while on a big prompt.
+     A counting wait note proves the page is alive, not stuck; once
+     tokens stream in, the note is replaced by the reply itself. */
   let waitTimer = null;
   if (cfg.custom) {
     const started = Date.now();
@@ -863,7 +901,7 @@ async function generate() {
       const secs = Math.round((Date.now() - started) / 1000);
       note.textContent = secs < 8
         ? "Waiting for your server…"
-        : "Waiting for your server… " + secs + "s. Slow replies can take a minute or two — keep this page open.";
+        : "Waiting for your server… " + secs + "s. The reply will stream in once it starts — keep this page open.";
     };
     tick();
     waitTimer = setInterval(tick, 1000);
@@ -872,21 +910,22 @@ async function generate() {
   let reply = "";
   let partialRaw = "";
   try {
-    if (cfg.custom) {
-      /* Plain request only — no SSE through the quick tunnel (see
-         CUSTOM_TIMEOUT_MS). Generous 180s timeout; Stop still works. */
-      reply = await plainReply(abortController.signal, CUSTOM_TIMEOUT_MS);
-    } else {
-      try {
-        reply = await streamReply(contentEl, abortController.signal, (full) => { partialRaw = full; });
-      } catch (err) {
-        if (err && err.name === "AbortError") throw err;
-        if (err && err.kind === "http" &&
-            (err.status === 401 || err.status === 403 || err.status === 429)) throw err;
-        /* stream cut (network/tunnel) or odd response: one plain retry */
-        showWaiting();
-        reply = await plainReply(abortController.signal, PLAIN_TIMEOUT_MS);
-      }
+    /* Stream first in BOTH modes. Custom mode reaches the Kaggle tunnel
+       through the proxy (X-Upstream-Base), so tokens render as they
+       arrive and a long reply has no total timeout — only the 60s
+       no-bytes idle timeout in streamReply. */
+    try {
+      reply = await streamReply(contentEl, abortController.signal, (full) => { partialRaw = full; });
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      if (partialRaw.trim()) throw err; /* tokens already shown — no silent restart */
+      if (err && err.kind === "http" &&
+          (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 429)) throw err;
+      /* Streaming failed before the first token (network cut, idle
+         timeout, tunnel 5xx, odd response): one plain retry, still
+         through the proxy in custom mode. */
+      showWaiting();
+      reply = await plainReply(abortController.signal, PLAIN_TIMEOUT_MS);
     }
     if (!reply.trim()) reply = "(The model sent an empty reply. Try again.)";
     else if (!splitThink(reply).answer.trim())
@@ -897,7 +936,19 @@ async function generate() {
     renderMessages();
   } catch (err) {
     row.remove();
-    if (err && err.name === "AbortError") {
+    if (partialRaw.trim() && err && err.name !== "AbortError" && err.kind !== "http") {
+      /* Tokens were already on screen when the stream died — keep what
+         arrived instead of replacing it with a bare error. */
+      const kept = splitThink(partialRaw).answer.trim()
+        ? partialRaw + "\n\n(Reply stopped early — the connection dropped.)"
+        : partialRaw + "\n\n(Stopped while the model was thinking.)";
+      currentChat().messages.push({ role: "assistant", content: kept, ts: Date.now() });
+      touchChat();
+      renderMessages();
+      toast(err.kind === "idle-timeout"
+        ? "Server stopped sending — partial reply kept."
+        : "Connection dropped — partial reply kept.");
+    } else if (err && err.name === "AbortError") {
       if (partialRaw.trim()) {
         const kept = splitThink(partialRaw).answer.trim()
           ? partialRaw
@@ -912,6 +963,11 @@ async function generate() {
       let msg;
       if (err && err.kind === "http") {
         msg = friendlyError(err.status, err.body || "", custom);
+      } else if (err && err.kind === "idle-timeout") {
+        msg = custom
+          ? "Your server stopped sending the reply (no data for " + err.seconds + " seconds). " +
+            "Check the Kaggle notebook is still running, then tap Retry."
+          : "The API stopped sending the reply (no data for " + err.seconds + " seconds). Try again.";
       } else if (err && err.kind === "timeout") {
         msg = custom
           ? "Your server took too long to reply (over " + err.seconds + " seconds). " +
