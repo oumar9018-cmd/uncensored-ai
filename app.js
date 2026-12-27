@@ -1,7 +1,7 @@
 "use strict";
 
 /* ---- config: change these three lines to switch provider/model ---- */
-const API_BASE = "https://api.malibu.tech/v1";
+const API_BASE = "https://uncensored-proxy.telepop.workers.dev/v1";
 const MODEL = "glm-5.3-flash-uncensored";
 const KEY_STORAGE = "malibu_api_key";
 /* ------------------------------------------------------------------ */
