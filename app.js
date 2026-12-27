@@ -1,0 +1,810 @@
+"use strict";
+
+/* ---- config: change these three lines to switch provider/model ---- */
+const API_BASE = "https://api.malibu.tech/v1";
+const MODEL = "glm-5.3-flash-uncensored";
+const KEY_STORAGE = "malibu_api_key";
+/* ------------------------------------------------------------------ */
+const CHATS_STORAGE = "uncensored_chats";
+const THEME_STORAGE = "uncensored_theme";
+const CURRENT_STORAGE = "uncensored_current_chat";
+
+const $ = (id) => document.getElementById(id);
+const chatScroll = $("chatScroll");
+const messagesEl = $("messages");
+const emptyState = $("emptyState");
+const input = $("input");
+const sendBtn = $("sendBtn");
+const stopBtn = $("stopBtn");
+const scrollBottomBtn = $("scrollBottomBtn");
+
+$("modelPill").textContent = MODEL;
+$("modelNote").textContent = MODEL;
+
+/* ---------------- icons ---------------- */
+const ICON = {
+  copy: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  check: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+  regen: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>',
+  avatar: '<svg viewBox="0 0 64 64" width="16" height="16"><path d="M14 16h36v24H34l-12 12V40h-8z" fill="#fff"/></svg>',
+};
+
+/* ---------------- storage helpers ---------------- */
+function lsGet(key, fallback) {
+  try { const v = localStorage.getItem(key); return v == null ? fallback : v; }
+  catch { return fallback; }
+}
+function lsSet(key, value) {
+  try {
+    if (value == null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch { /* private mode — just won't persist */ }
+}
+function getKey() { return lsGet(KEY_STORAGE, ""); }
+function setKey(value) { lsSet(KEY_STORAGE, value || null); refreshKeyUI(); }
+function refreshKeyUI() { $("keyDot").hidden = !getKey(); }
+refreshKeyUI();
+
+/* ---------------- theme ---------------- */
+$("themeBtn").addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  lsSet(THEME_STORAGE, next);
+});
+
+/* ---------------- toast ---------------- */
+let toastTimer = null;
+function toast(text) {
+  const el = $("toast");
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3000);
+}
+
+/* ---------------- copy ---------------- */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch { ok = false; }
+    ta.remove();
+    return ok;
+  }
+}
+function flashCopied(btn) {
+  const original = btn.innerHTML;
+  btn.innerHTML = ICON.check + "<span>Copied</span>";
+  btn.classList.add("copied");
+  setTimeout(() => { btn.innerHTML = original; btn.classList.remove("copied"); }, 1600);
+}
+
+/* ---------------- markdown, XSS-safe ----------------
+   Everything is HTML-escaped first; only our own tags are added after.
+   Code spans and links are pulled out to placeholders before emphasis
+   rules run, so their contents are never re-processed. */
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function renderInline(text) {
+  const stash = [];
+  const keep = (html) => "\u0000" + (stash.push(html) - 1) + "\u0000";
+  let work = escapeHtml(text);
+  // inline code
+  work = work.replace(/`([^`\n]+)`/g, (_, code) => keep("<code>" + code + "</code>"));
+  // images -> link with alt text (no remote loading)
+  work = work.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_, alt, url) => keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + (alt || url) + "</a>"));
+  // links
+  work = work.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_, label, url) => keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + "</a>"));
+  // bare URLs
+  work = work.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g,
+    (_, pre, url) => pre + keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>"));
+  // emphasis
+  work = work.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>");
+  work = work.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  work = work.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+  work = work.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  work = work.replace(/(^|[^*\w])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  work = work.replace(/(^|[^_\w])_([^_\n]+)_/g, "$1<em>$2</em>");
+  return work.replace(/\u0000(\d+)\u0000/g, (_, n) => stash[Number(n)]);
+}
+
+const RE_FENCE = /^```\s*([\w+-]*)\s*$/;
+const RE_HEADING = /^(#{1,6})\s+(.*)$/;
+const RE_HR = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
+const RE_QUOTE = /^\s{0,3}>\s?(.*)$/;
+const RE_LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+const RE_TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+
+function splitTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+function tableAligns(sepLine) {
+  return splitTableRow(sepLine).map((c) => {
+    const left = c.startsWith(":"), right = c.endsWith(":");
+    return left && right ? "center" : right ? "right" : "";
+  });
+}
+
+function renderList(lines, start, baseIndent) {
+  let i = start;
+  let type = null;
+  let html = "";
+  while (i < lines.length) {
+    const m = lines[i].match(RE_LIST);
+    if (!m) break;
+    const indent = m[1].replace(/\t/g, "  ").length;
+    if (indent < baseIndent) break;
+    if (indent > baseIndent) break; // handled as child of previous item below
+    const itemType = /^\d/.test(m[2]) ? "ol" : "ul";
+    if (!type) { type = itemType; html += "<" + type + ">"; }
+    else if (itemType !== type) break;
+    let text = m[3];
+    // task list checkbox
+    text = text.replace(/^\[ \]\s+/, "☐ ").replace(/^\[[xX]\]\s+/, "☑ ");
+    i++;
+    // children: following lines indented deeper (nested list or continuation)
+    let childHtml = "";
+    while (i < lines.length) {
+      const cm = lines[i].match(RE_LIST);
+      const cIndent = cm ? cm[1].replace(/\t/g, "  ").length : -1;
+      if (cm && cIndent > baseIndent) {
+        const [nested, next] = renderList(lines, i, cIndent);
+        childHtml += nested;
+        i = next;
+      } else if (!cm && lines[i].trim() !== "" && /^\s{2,}/.test(lines[i]) && !RE_FENCE.test(lines[i].trim())) {
+        text += " " + lines[i].trim();
+        i++;
+      } else break;
+    }
+    html += "<li>" + renderInline(text) + childHtml + "</li>";
+  }
+  if (type) html += "</" + type + ">";
+  return [html, i];
+}
+
+function isBlockStart(lines, i) {
+  const line = lines[i];
+  const t = line.trim();
+  if (t === "") return true;
+  if (RE_FENCE.test(t) || RE_HEADING.test(t) || RE_HR.test(line) || RE_QUOTE.test(line)) return true;
+  if (RE_LIST.test(line)) return true;
+  if (t.includes("|") && i + 1 < lines.length && RE_TABLE_SEP.test(lines[i + 1])) return true;
+  return false;
+}
+
+function renderMarkdown(text) {
+  const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+  let html = "";
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const t = line.trim();
+    if (t === "") { i++; continue; }
+
+    const fence = t.match(RE_FENCE);
+    if (fence) {
+      const lang = fence[1] || "code";
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) { buf.push(lines[i]); i++; }
+      i++; // closing fence (or EOF while streaming)
+      html += '<div class="code-block"><div class="code-head">' +
+        '<span class="code-lang">' + escapeHtml(lang) + "</span>" +
+        '<button class="code-copy" data-action="code-copy" aria-label="Copy code">' + ICON.copy + "<span>Copy</span></button>" +
+        "</div><pre><code>" + escapeHtml(buf.join("\n")) + "</code></pre></div>";
+      continue;
+    }
+
+    const heading = t.match(RE_HEADING);
+    if (heading) {
+      const level = Math.min(heading[1].length, 4);
+      html += "<h" + level + ">" + renderInline(heading[2].replace(/\s+#+\s*$/, "")) + "</h" + level + ">";
+      i++;
+      continue;
+    }
+
+    if (RE_HR.test(line)) { html += "<hr>"; i++; continue; }
+
+    if (RE_QUOTE.test(line)) {
+      const buf = [];
+      while (i < lines.length && RE_QUOTE.test(lines[i])) {
+        buf.push(lines[i].match(RE_QUOTE)[1]);
+        i++;
+      }
+      html += "<blockquote>" + renderMarkdown(buf.join("\n")) + "</blockquote>";
+      continue;
+    }
+
+    if (t.includes("|") && i + 1 < lines.length && RE_TABLE_SEP.test(lines[i + 1])) {
+      const head = splitTableRow(line);
+      const aligns = tableAligns(lines[i + 1]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() !== "" && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const cell = (tag, value, idx) =>
+        "<" + tag + (aligns[idx] ? ' align="' + aligns[idx] + '"' : "") + ">" +
+        renderInline(value || "") + "</" + tag + ">";
+      html += '<div class="table-wrap"><table><thead><tr>' +
+        head.map((c, idx) => cell("th", c, idx)).join("") + "</tr></thead><tbody>" +
+        rows.map((r) => "<tr>" + head.map((_, idx) => cell("td", r[idx], idx)).join("") + "</tr>").join("") +
+        "</tbody></table></div>";
+      continue;
+    }
+
+    if (RE_LIST.test(line)) {
+      const indent = line.match(RE_LIST)[1].replace(/\t/g, "  ").length;
+      const [listHtml, next] = renderList(lines, i, indent);
+      html += listHtml;
+      i = next;
+      continue;
+    }
+
+    // paragraph: collect until blank line or another block
+    const buf = [t];
+    i++;
+    while (i < lines.length && !isBlockStart(lines, i)) { buf.push(lines[i].trim()); i++; }
+    html += "<p>" + buf.map(renderInline).join("<br>") + "</p>";
+  }
+  return html || "<p></p>";
+}
+
+/* ---------------- chats state ---------------- */
+let chats = [];
+try { chats = JSON.parse(lsGet(CHATS_STORAGE, "[]")) || []; } catch { chats = []; }
+if (!Array.isArray(chats)) chats = [];
+let currentId = null;
+let generating = false;
+let abortController = null;
+let stickToBottom = true;
+
+function currentChat() { return chats.find((c) => c.id === currentId) || null; }
+function currentMessages() { const c = currentChat(); return c ? c.messages : []; }
+
+function saveChats() {
+  chats = chats.slice(0, 50);
+  lsSet(CHATS_STORAGE, JSON.stringify(chats));
+}
+function ensureChat(firstText) {
+  let chat = currentChat();
+  if (!chat) {
+    chat = {
+      id: "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+      title: firstText.trim().replace(/\s+/g, " ").slice(0, 42) || "New chat",
+      ts: Date.now(),
+      messages: [],
+    };
+    chats.unshift(chat);
+    setCurrent(chat.id);
+  }
+  return chat;
+}
+function setCurrent(id) {
+  currentId = id;
+  lsSet(CURRENT_STORAGE, id);
+}
+function touchChat() {
+  const chat = currentChat();
+  if (!chat) return;
+  chat.ts = Date.now();
+  chats.sort((a, b) => b.ts - a.ts);
+  saveChats();
+  renderChatList();
+  $("chatTitle").textContent = chat.title;
+}
+
+/* ---------------- sidebar ---------------- */
+const sidebar = $("sidebar");
+const sidebarBackdrop = $("sidebarBackdrop");
+function openSidebar() { sidebar.classList.add("open"); sidebarBackdrop.hidden = false; }
+function closeSidebar() { sidebar.classList.remove("open"); sidebarBackdrop.hidden = true; }
+$("menuBtn").addEventListener("click", openSidebar);
+$("closeSidebarBtn").addEventListener("click", closeSidebar);
+sidebarBackdrop.addEventListener("click", closeSidebar);
+
+function renderChatList() {
+  const list = $("chatList");
+  list.innerHTML = "";
+  if (!chats.length) {
+    const div = document.createElement("div");
+    div.className = "chat-list-empty";
+    div.textContent = "No chats yet. Your chats are saved on this device.";
+    list.appendChild(div);
+    return;
+  }
+  for (const chat of chats) {
+    const item = document.createElement("div");
+    item.className = "chat-item" + (chat.id === currentId ? " active" : "");
+    item.setAttribute("role", "button");
+    item.tabIndex = 0;
+    const title = document.createElement("span");
+    title.className = "chat-item-title";
+    title.textContent = chat.title;
+    const del = document.createElement("button");
+    del.className = "chat-item-del";
+    del.setAttribute("aria-label", "Delete chat");
+    del.title = "Delete chat";
+    del.innerHTML = ICON.trash;
+    del.addEventListener("click", (e) => { e.stopPropagation(); deleteChat(chat.id); });
+    item.appendChild(title);
+    item.appendChild(del);
+    item.addEventListener("click", () => { selectChat(chat.id); closeSidebar(); });
+    item.addEventListener("keydown", (e) => { if (e.key === "Enter") { selectChat(chat.id); closeSidebar(); } });
+    list.appendChild(item);
+  }
+}
+function deleteChat(id) {
+  if (generating && id === currentId && abortController) abortController.abort();
+  chats = chats.filter((c) => c.id !== id);
+  saveChats();
+  if (id === currentId) { setCurrent(null); renderMessages(); }
+  renderChatList();
+  toast("Chat deleted.");
+}
+function selectChat(id) {
+  if (generating && abortController) abortController.abort();
+  setCurrent(id);
+  renderChatList();
+  renderMessages();
+  scrollToBottom(true);
+}
+
+/* ---------------- message rendering ---------------- */
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+function actionBtn(action, idx, icon, label) {
+  return '<button class="action-btn" data-action="' + action + '" data-idx="' + idx +
+    '" aria-label="' + label + '" title="' + label + '">' + icon +
+    (label ? "<span>" + label + "</span>" : "") + "</button>";
+}
+
+function messageEl(msg, idx, isLast) {
+  const row = document.createElement("div");
+  row.className = "msg " + msg.role;
+  row.dataset.idx = idx;
+  if (msg.role === "user") {
+    const wrap = document.createElement("div");
+    wrap.className = "user-wrap";
+    const bubble = document.createElement("div");
+    bubble.className = "user-bubble";
+    bubble.textContent = msg.content;
+    const actions = document.createElement("div");
+    actions.className = "msg-actions";
+    actions.innerHTML =
+      actionBtn("copy", idx, ICON.copy, "") +
+      actionBtn("edit", idx, ICON.edit, "") +
+      '<span class="msg-time">' + fmtTime(msg.ts) + "</span>";
+    wrap.appendChild(bubble);
+    wrap.appendChild(actions);
+    row.appendChild(wrap);
+  } else {
+    const inner = document.createElement("div");
+    inner.className = "assistant-row";
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    avatar.innerHTML = ICON.avatar;
+    const body = document.createElement("div");
+    body.className = "assistant-body";
+    const name = document.createElement("div");
+    name.className = "assistant-name";
+    name.textContent = "Uncensored AI";
+    const content = document.createElement("div");
+    content.className = "msg-content md";
+    content.innerHTML = renderMarkdown(msg.content);
+    const actions = document.createElement("div");
+    actions.className = "msg-actions";
+    actions.innerHTML =
+      actionBtn("copy", idx, ICON.copy, "Copy") +
+      (isLast ? actionBtn("regen", idx, ICON.regen, "Regenerate") : "") +
+      '<span class="msg-time">' + fmtTime(msg.ts) + "</span>";
+    body.appendChild(name);
+    body.appendChild(content);
+    body.appendChild(actions);
+    inner.appendChild(avatar);
+    inner.appendChild(body);
+    row.appendChild(inner);
+  }
+  return row;
+}
+
+function renderMessages() {
+  const msgs = currentMessages();
+  messagesEl.innerHTML = "";
+  emptyState.hidden = msgs.length > 0;
+  const chat = currentChat();
+  $("chatTitle").textContent = chat ? chat.title : "New chat";
+  msgs.forEach((msg, idx) => {
+    messagesEl.appendChild(messageEl(msg, idx, idx === msgs.length - 1 && msg.role === "assistant"));
+  });
+}
+
+/* streaming / error rows (transient, not saved) */
+function addTransientRow(kind) {
+  emptyState.hidden = true;
+  const row = document.createElement("div");
+  row.className = "msg assistant" + (kind === "error" ? " error" : "");
+  row.innerHTML =
+    '<div class="assistant-row"><div class="avatar">' + ICON.avatar + "</div>" +
+    '<div class="assistant-body"><div class="assistant-name">Uncensored AI</div>' +
+    '<div class="msg-content md"></div><div class="msg-actions"></div></div></div>';
+  messagesEl.appendChild(row);
+  return row;
+}
+
+/* ---------------- scrolling ---------------- */
+function nearBottom() {
+  return chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 160;
+}
+function scrollToBottom(force) {
+  if (force || stickToBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
+  updateScrollBtn();
+}
+function updateScrollBtn() {
+  scrollBottomBtn.hidden = nearBottom();
+}
+chatScroll.addEventListener("scroll", () => {
+  stickToBottom = nearBottom();
+  updateScrollBtn();
+});
+scrollBottomBtn.addEventListener("click", () => {
+  stickToBottom = true;
+  chatScroll.scrollTo({ top: chatScroll.scrollHeight, behavior: "smooth" });
+});
+
+/* ---------------- settings modal ---------------- */
+const modal = $("settingsModal");
+const keyInput = $("keyInput");
+const keyStatus = $("keyStatus");
+function openSettings(message) {
+  keyInput.value = getKey();
+  keyStatus.textContent = message || (getKey() ? "A key is saved on this device." : "");
+  keyStatus.className = "key-status" + (message ? " bad" : getKey() ? " ok" : "");
+  modal.hidden = false;
+  setTimeout(() => keyInput.focus(), 60);
+}
+function closeSettings() { modal.hidden = true; }
+$("settingsBtn").addEventListener("click", () => openSettings());
+$("closeSettingsBtn").addEventListener("click", closeSettings);
+modal.addEventListener("click", (e) => { if (e.target === modal) closeSettings(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { closeSettings(); closeSidebar(); }
+});
+$("saveKeyBtn").addEventListener("click", () => {
+  const value = keyInput.value.trim();
+  if (!value) {
+    keyStatus.textContent = "Paste your key first.";
+    keyStatus.className = "key-status bad";
+    return;
+  }
+  if (!value.startsWith("mp_")) {
+    keyStatus.textContent = "That does not look like a Malibu key (it should start with mp_). Saved anyway — check it if chat fails.";
+    keyStatus.className = "key-status bad";
+  } else {
+    keyStatus.textContent = "Key saved on this device.";
+    keyStatus.className = "key-status ok";
+  }
+  setKey(value);
+  setTimeout(closeSettings, 650);
+});
+$("removeKeyBtn").addEventListener("click", () => {
+  setKey("");
+  keyInput.value = "";
+  keyStatus.textContent = "Key removed from this device.";
+  keyStatus.className = "key-status";
+});
+
+/* ---------------- API ---------------- */
+function friendlyError(status, bodyText) {
+  if (status === 401 || status === 403)
+    return "Your API key was rejected. Open settings (top right) and check the key.";
+  if (status === 429)
+    return "Rate limit reached. The free pool may be busy or today's free quota is used up. Wait a bit and try again.";
+  if (status === 404)
+    return "The model was not found on the API. The free model may have changed — check malibu.tech/console.";
+  if (status >= 500)
+    return "The API server had a problem. Try again in a minute.";
+  let detail = "";
+  try {
+    const parsed = JSON.parse(bodyText);
+    detail = (parsed && parsed.error && parsed.error.message) || (parsed && parsed.message) || "";
+  } catch { /* ignore */ }
+  return "Something went wrong (error " + status + ")." + (detail ? " " + detail : " Try again.");
+}
+
+function apiMessages() {
+  return currentMessages().slice(-20).map((m) => ({ role: m.role, content: m.content }));
+}
+async function callApi(stream, signal) {
+  return fetch(API_BASE + "/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer " + getKey(),
+    },
+    body: JSON.stringify({ model: MODEL, messages: apiMessages(), stream: !!stream }),
+    signal,
+  });
+}
+
+async function streamReply(contentEl, signal, onDelta) {
+  const res = await callApi(true, signal);
+  if (!res.ok) throw { status: res.status, body: await res.text().catch(() => "") };
+  if (!res.body || !res.body.getReader) throw { status: 0, body: "no-stream" };
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let full = "";
+  let rafPending = false;
+  const paint = () => {
+    rafPending = false;
+    contentEl.innerHTML = renderMarkdown(full);
+    contentEl.classList.add("stream-cursor");
+    scrollToBottom(false);
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const data = trimmed.slice(5).trim();
+      if (data === "[DONE]") continue;
+      try {
+        const json = JSON.parse(data);
+        const delta = (json.choices && json.choices[0] && json.choices[0].delta && json.choices[0].delta.content) || "";
+        if (delta) {
+          full += delta;
+          if (onDelta) onDelta(full);
+          if (!rafPending) { rafPending = true; requestAnimationFrame(paint); }
+        }
+      } catch { /* partial JSON line — ignore */ }
+    }
+  }
+  contentEl.classList.remove("stream-cursor");
+  return full;
+}
+
+async function plainReply(signal) {
+  const res = await callApi(false, signal);
+  if (!res.ok) throw { status: res.status, body: await res.text().catch(() => "") };
+  const json = await res.json();
+  return (json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content) || "";
+}
+
+/* Generate a reply for the current chat (last message must be the user's). */
+async function generate() {
+  if (generating) return;
+  generating = true;
+  abortController = new AbortController();
+  sendBtn.hidden = true;
+  stopBtn.hidden = false;
+  stickToBottom = true;
+
+  const row = addTransientRow("assistant");
+  const contentEl = row.querySelector(".msg-content");
+  contentEl.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
+  scrollToBottom(true);
+
+  let reply = "";
+  let partialRaw = "";
+  try {
+    try {
+      reply = await streamReply(contentEl, abortController.signal, (full) => { partialRaw = full; });
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      if (err && (err.status === 401 || err.status === 403 || err.status === 429)) throw err;
+      contentEl.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
+      reply = await plainReply(abortController.signal);
+    }
+    if (!reply.trim()) reply = "(The model sent an empty reply. Try again.)";
+    currentChat().messages.push({ role: "assistant", content: reply, ts: Date.now() });
+    touchChat();
+    row.remove();
+    renderMessages();
+  } catch (err) {
+    row.remove();
+    if (err && err.name === "AbortError") {
+      if (partialRaw.trim()) {
+        currentChat().messages.push({ role: "assistant", content: partialRaw, ts: Date.now() });
+        touchChat();
+        renderMessages();
+      }
+      toast("Stopped.");
+    } else {
+      const msg = err && typeof err.status === "number" && err.status > 0
+        ? friendlyError(err.status, err.body || "")
+        : "Could not reach the API. Check your internet connection and try again.";
+      const errRow = addTransientRow("error");
+      errRow.querySelector(".msg-content").innerHTML = renderMarkdown(msg);
+      errRow.querySelector(".msg-actions").innerHTML =
+        '<button class="action-btn" data-action="retry">' + ICON.regen + "<span>Retry</span></button>";
+    }
+  } finally {
+    generating = false;
+    abortController = null;
+    stopBtn.hidden = true;
+    sendBtn.hidden = false;
+    updateSendState();
+    scrollToBottom(false);
+    input.focus();
+  }
+}
+
+function send(text) {
+  const prompt = text.trim();
+  if (!prompt || generating) return;
+  if (!getKey()) {
+    openSettings("Add your Malibu API key first, then send again.");
+    return;
+  }
+  const chat = ensureChat(prompt);
+  chat.messages.push({ role: "user", content: prompt, ts: Date.now() });
+  touchChat();
+  renderMessages();
+  scrollToBottom(true);
+  generate();
+}
+
+/* ---------------- message actions (delegated) ---------------- */
+messagesEl.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (!btn) return;
+  const action = btn.dataset.action;
+  const idx = Number(btn.dataset.idx);
+
+  if (action === "code-copy") {
+    const code = btn.closest(".code-block").querySelector("code").textContent;
+    if (await copyText(code)) flashCopied(btn);
+    else toast("Copy failed.");
+    return;
+  }
+  if (action === "retry") {
+    btn.closest(".msg").remove();
+    generate();
+    return;
+  }
+  const msg = currentMessages()[idx];
+  if (!msg) return;
+  if (action === "copy") {
+    if (await copyText(msg.content)) flashCopied(btn);
+    else toast("Copy failed.");
+  } else if (action === "regen") {
+    if (generating) return;
+    const chat = currentChat();
+    chat.messages = chat.messages.slice(0, idx); // drop this assistant reply
+    touchChat();
+    renderMessages();
+    scrollToBottom(true);
+    generate();
+  } else if (action === "edit") {
+    if (generating) return;
+    startEdit(idx);
+  }
+});
+
+function startEdit(idx) {
+  const msg = currentMessages()[idx];
+  const row = messagesEl.querySelector('.msg[data-idx="' + idx + '"]');
+  if (!row || !msg) return;
+  const wrap = row.querySelector(".user-wrap");
+  wrap.innerHTML = "";
+  const box = document.createElement("div");
+  box.className = "edit-box";
+  const ta = document.createElement("textarea");
+  ta.value = msg.content;
+  ta.rows = Math.min(8, Math.max(2, msg.content.split("\n").length + 1));
+  const actions = document.createElement("div");
+  actions.className = "edit-actions";
+  const cancel = document.createElement("button");
+  cancel.className = "btn btn-ghost";
+  cancel.textContent = "Cancel";
+  const save = document.createElement("button");
+  save.className = "btn btn-primary";
+  save.textContent = "Save & send";
+  actions.appendChild(cancel);
+  actions.appendChild(save);
+  box.appendChild(ta);
+  box.appendChild(actions);
+  wrap.appendChild(box);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+  cancel.addEventListener("click", renderMessages);
+  save.addEventListener("click", () => {
+    const text = ta.value.trim();
+    if (!text) { toast("Message is empty."); return; }
+    if (!getKey()) { openSettings("Add your Malibu API key first."); return; }
+    const chat = currentChat();
+    chat.messages = chat.messages.slice(0, idx);
+    chat.messages.push({ role: "user", content: text, ts: Date.now() });
+    touchChat();
+    renderMessages();
+    scrollToBottom(true);
+    generate();
+  });
+}
+
+/* ---------------- composer ---------------- */
+function updateSendState() {
+  sendBtn.disabled = generating || !input.value.trim();
+}
+function autoGrow() {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 170) + "px";
+}
+input.addEventListener("input", () => { autoGrow(); updateSendState(); });
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    submit();
+  }
+});
+function submit() {
+  const text = input.value;
+  if (!text.trim() || generating) return;
+  if (!getKey()) { send(text); return; } // opens settings, keeps the text
+  input.value = "";
+  autoGrow();
+  updateSendState();
+  send(text);
+}
+sendBtn.addEventListener("click", submit);
+stopBtn.addEventListener("click", () => { if (abortController) abortController.abort(); });
+
+function newChat() {
+  if (generating && abortController) abortController.abort();
+  setCurrent(null);
+  renderChatList();
+  renderMessages();
+  input.value = "";
+  autoGrow();
+  updateSendState();
+  closeSidebar();
+  input.focus();
+}
+$("newChatBtn").addEventListener("click", newChat);
+$("sidebarNewChatBtn").addEventListener("click", newChat);
+
+document.querySelectorAll(".chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    input.value = chip.dataset.prompt || "";
+    autoGrow();
+    updateSendState();
+    submit();
+  });
+});
+
+/* ---------------- init ---------------- */
+const savedCurrent = lsGet(CURRENT_STORAGE, null);
+if (savedCurrent && chats.some((c) => c.id === savedCurrent)) currentId = savedCurrent;
+renderChatList();
+renderMessages();
+updateSendState();
+if (!getKey()) {
+  setTimeout(() => toast("Tap the gear (top right) to add your free API key."), 700);
+}
