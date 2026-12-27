@@ -677,7 +677,14 @@ $("removeKeyBtn").addEventListener("click", () => {
 /* ---------------- API ---------------- */
 function friendlyError(status, bodyText, custom) {
   const tag = " (HTTP " + status + ")";
+  let detail = "";
+  try {
+    const parsed = JSON.parse(bodyText);
+    detail = (parsed && parsed.error && parsed.error.message) || (parsed && parsed.message) || "";
+  } catch { /* ignore */ }
   if (custom) {
+    if (status === 503 && /busy/i.test(detail))
+      return detail + tag;
     if (status === 401 || status === 403)
       return "Your server rejected the API key. Open settings (top right) and check the key — or clear it if your server does not need one." + tag;
     if (status === 429)
@@ -687,7 +694,7 @@ function friendlyError(status, bodyText, custom) {
     if (status === 502 || status === 503 || status === 504 || status === 524)
       return "The tunnel to your Kaggle server timed out or dropped. The notebook may still be running — wait a few seconds and tap Retry. Shorter chats and Thinking OFF reply faster." + tag;
     if (status >= 500)
-      return "Your Kaggle server had a problem. Check the notebook is still running, then try again." + tag;
+      return (detail || "Your Kaggle server had a problem. Check the notebook is still running, then try again.") + tag;
   }
   if (status === 401 || status === 403)
     return "Your API key was rejected. Open settings (top right) and check the key." + tag;
@@ -696,12 +703,7 @@ function friendlyError(status, bodyText, custom) {
   if (status === 404)
     return "The model was not found on the API. The free model may have changed — check malibu.tech/console." + tag;
   if (status >= 500)
-    return "The API server had a problem. Try again in a minute." + tag;
-  let detail = "";
-  try {
-    const parsed = JSON.parse(bodyText);
-    detail = (parsed && parsed.error && parsed.error.message) || (parsed && parsed.message) || "";
-  } catch { /* ignore */ }
+    return (detail || "The API server had a problem. Try again in a minute.") + tag;
   return "Something went wrong (error " + status + ")." + (detail ? " " + detail : " Try again.");
 }
 
@@ -827,15 +829,28 @@ async function streamReply(contentEl, signal, onDelta) {
         if (!trimmed.startsWith("data:")) continue;
         const data = trimmed.slice(5).trim();
         if (data === "[DONE]") continue;
+        let json;
         try {
-          const json = JSON.parse(data);
-          const delta = (json.choices && json.choices[0] && json.choices[0].delta && json.choices[0].delta.content) || "";
-          if (delta) {
-            full += delta;
-            if (onDelta) onDelta(full);
-            if (!rafPending) { rafPending = true; requestAnimationFrame(paint); }
-          }
-        } catch { /* partial JSON line — ignore */ }
+          json = JSON.parse(data);
+        } catch { continue; /* partial JSON line — ignore */ }
+        if (json && json.error) {
+          /* Older servers sent busy/generation errors as an SSE chunk
+             with HTTP 200. Surface the message instead of returning an
+             empty reply. */
+          const code = Number(json.error.code || json.error.status) || 500;
+          throw {
+            kind: "sse-error",
+            status: code,
+            message: json.error.message || "The server sent an error.",
+            body: JSON.stringify(json),
+          };
+        }
+        const delta = (json.choices && json.choices[0] && json.choices[0].delta && json.choices[0].delta.content) || "";
+        if (delta) {
+          full += delta;
+          if (onDelta) onDelta(full);
+          if (!rafPending) { rafPending = true; requestAnimationFrame(paint); }
+        }
       }
     }
     contentEl.classList.remove("stream-cursor");
@@ -863,9 +878,41 @@ async function plainReply(signal, timeoutMs) {
       throw { kind: "bad-response", status: res.status };
     }
     if (json && json.error) {
-      throw { kind: "http", status: res.status, body: JSON.stringify(json) };
+      throw {
+        kind: "sse-error",
+        status: Number(json.error.code || json.error.status) || res.status,
+        message: json.error.message || "The server sent an error.",
+        body: JSON.stringify(json),
+      };
     }
     return (json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content) || "";
+  });
+}
+
+function isBusy503(err) {
+  return !!err && err.status === 503 &&
+    (err.kind === "http" || err.kind === "sse-error");
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -881,10 +928,14 @@ async function generate() {
   const row = addTransientRow("assistant");
   const contentEl = row.querySelector(".msg-content");
   const cfg = getApiConfig();
-  const showWaiting = () => {
+  let waitNoteOverride = "";
+  const showWaiting = (noteText) => {
+    waitNoteOverride = noteText || "";
     contentEl.innerHTML =
       '<span class="typing"><span></span><span></span><span></span></span>' +
-      (cfg.custom ? '<div class="wait-note"></div>' : "");
+      ((cfg.custom || noteText) ? '<div class="wait-note"></div>' : "");
+    const note = contentEl.querySelector(".wait-note");
+    if (note && noteText) note.textContent = noteText;
   };
   showWaiting();
   scrollToBottom(true);
@@ -898,6 +949,10 @@ async function generate() {
     const tick = () => {
       const note = contentEl.querySelector(".wait-note");
       if (!note) return;
+      if (waitNoteOverride) {
+        note.textContent = waitNoteOverride;
+        return;
+      }
       const secs = Math.round((Date.now() - started) / 1000);
       note.textContent = secs < 8
         ? "Waiting for your server…"
@@ -914,18 +969,33 @@ async function generate() {
        through the proxy (X-Upstream-Base), so tokens render as they
        arrive and a long reply has no total timeout — only the 60s
        no-bytes idle timeout in streamReply. */
+    const attemptOnce = async () => {
+      try {
+        return await streamReply(contentEl, abortController.signal, (full) => { partialRaw = full; });
+      } catch (err) {
+        if (err && err.name === "AbortError") throw err;
+        if (partialRaw.trim()) throw err; /* tokens already shown — no silent restart */
+        if (isBusy503(err)) throw err; /* handled by the timed retry below */
+        if (err && (err.kind === "http" || err.kind === "sse-error") &&
+            (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 429)) throw err;
+        /* Streaming failed before the first token (network cut, idle
+           timeout, tunnel 5xx, odd response): one plain retry, still
+           through the proxy in custom mode. */
+        showWaiting();
+        return plainReply(abortController.signal, PLAIN_TIMEOUT_MS);
+      }
+    };
+
     try {
-      reply = await streamReply(contentEl, abortController.signal, (full) => { partialRaw = full; });
+      reply = await attemptOnce();
     } catch (err) {
-      if (err && err.name === "AbortError") throw err;
-      if (partialRaw.trim()) throw err; /* tokens already shown — no silent restart */
-      if (err && err.kind === "http" &&
-          (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 429)) throw err;
-      /* Streaming failed before the first token (network cut, idle
-         timeout, tunnel 5xx, odd response): one plain retry, still
-         through the proxy in custom mode. */
+      if (!isBusy503(err) || partialRaw.trim()) throw err;
+      /* Server is generating another reply: wait, then retry once. */
+      showWaiting("Server busy, retrying...");
+      await sleepAbortable(10000, abortController.signal);
+      partialRaw = "";
       showWaiting();
-      reply = await plainReply(abortController.signal, PLAIN_TIMEOUT_MS);
+      reply = await attemptOnce();
     }
     if (!reply.trim()) reply = "(The model sent an empty reply. Try again.)";
     else if (!splitThink(reply).answer.trim())
@@ -940,14 +1010,18 @@ async function generate() {
       /* Tokens were already on screen when the stream died — keep what
          arrived instead of replacing it with a bare error. */
       const kept = splitThink(partialRaw).answer.trim()
-        ? partialRaw + "\n\n(Reply stopped early — the connection dropped.)"
+        ? partialRaw + (err.kind === "sse-error"
+            ? "\n\n(Server error: " + (err.message || "generation failed") + ")"
+            : "\n\n(Reply stopped early — the connection dropped.)")
         : partialRaw + "\n\n(Stopped while the model was thinking.)";
       currentChat().messages.push({ role: "assistant", content: kept, ts: Date.now() });
       touchChat();
       renderMessages();
       toast(err.kind === "idle-timeout"
         ? "Server stopped sending — partial reply kept."
-        : "Connection dropped — partial reply kept.");
+        : err.kind === "sse-error"
+          ? "Server error — partial reply kept."
+          : "Connection dropped — partial reply kept.");
     } else if (err && err.name === "AbortError") {
       if (partialRaw.trim()) {
         const kept = splitThink(partialRaw).answer.trim()
@@ -961,7 +1035,7 @@ async function generate() {
     } else {
       const custom = cfg.custom;
       let msg;
-      if (err && err.kind === "http") {
+      if (err && (err.kind === "http" || err.kind === "sse-error")) {
         msg = friendlyError(err.status, err.body || "", custom);
       } else if (err && err.kind === "idle-timeout") {
         msg = custom
