@@ -9,6 +9,13 @@ const DEFAULT_MODEL = "glm-5.3-flash-uncensored";
 const CUSTOM_MODEL = "qwen3-8b-uncensored";
 const KEY_STORAGE = "malibu_api_key";
 const SERVER_STORAGE = "uncensored_server_url";
+/* Own-server (Kaggle tunnel) replies are plain, non-streaming requests:
+   SSE through a trycloudflare quick tunnel can sit buffered / get cut
+   while the server still finishes with 200, and the phone then only
+   sees a dead connection. A plain request either arrives whole or
+   fails cleanly. Generation on a T4 is slow, so allow a full 3 min. */
+const CUSTOM_TIMEOUT_MS = 180000;
+const PLAIN_TIMEOUT_MS = 120000;
 /* ------------------------------------------------------------------ */
 const CHATS_STORAGE = "uncensored_chats";
 const THEME_STORAGE = "uncensored_theme";
@@ -51,9 +58,11 @@ function getServerUrl() { return lsGet(SERVER_STORAGE, "").trim(); }
 /* Turn whatever the user pasted into an OpenAI-style base ending in /v1.
    Handles a missing scheme, trailing slashes, and a pasted ".../v1". */
 function normalizeServerBase(raw) {
-  let url = String(raw || "").trim().replace(/\/+$/, "");
+  let url = String(raw || "").trim().replace(/\s+/g, "").replace(/\/+$/, "");
   if (!url) return "";
   if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+  /* tolerate a pasted full endpoint or ".../v1" */
+  url = url.replace(/\/v1\/chat\/completions$/i, "").replace(/\/chat\/completions$/i, "");
   if (!/\/v1$/i.test(url)) url += "/v1";
   return url;
 }
@@ -68,7 +77,11 @@ function isValidServerUrl(raw) {
 function getApiConfig() {
   const server = getServerUrl();
   if (server) {
-    return { custom: true, base: normalizeServerBase(server), model: CUSTOM_MODEL, key: getKey() };
+    /* Never send a saved Malibu (mp_...) key to the user's own server:
+       it needs no key, and the key would only leak into tunnel logs. */
+    const key = getKey();
+    return { custom: true, base: normalizeServerBase(server), model: CUSTOM_MODEL,
+             key: key && !key.startsWith("mp_") ? key : "" };
   }
   return { custom: false, base: DEFAULT_API_BASE, model: DEFAULT_MODEL, key: getKey() };
 }
@@ -658,24 +671,27 @@ $("removeKeyBtn").addEventListener("click", () => {
 
 /* ---------------- API ---------------- */
 function friendlyError(status, bodyText, custom) {
+  const tag = " (HTTP " + status + ")";
   if (custom) {
     if (status === 401 || status === 403)
-      return "Your server rejected the API key. Open settings (top right) and check the key — or clear it if your server does not need one.";
+      return "Your server rejected the API key. Open settings (top right) and check the key — or clear it if your server does not need one." + tag;
     if (status === 429)
-      return "Your server is busy right now. Wait a bit and try again.";
+      return "Your server is busy right now. Wait a bit and try again." + tag;
     if (status === 404)
-      return "Your server answered, but the chat address was not found. Check the Server URL in settings (top right) — paste the fresh tunnel link from Kaggle.";
+      return "Your server answered, but the chat address was not found. Check the Server URL in settings (top right) — paste the fresh tunnel link from Kaggle." + tag;
+    if (status === 502 || status === 503 || status === 504 || status === 524)
+      return "The tunnel to your Kaggle server timed out or dropped. The notebook may still be running — wait a few seconds and tap Retry. Shorter chats and Thinking OFF reply faster." + tag;
     if (status >= 500)
-      return "Your Kaggle server had a problem. Check the notebook is still running, then try again.";
+      return "Your Kaggle server had a problem. Check the notebook is still running, then try again." + tag;
   }
   if (status === 401 || status === 403)
-    return "Your API key was rejected. Open settings (top right) and check the key.";
+    return "Your API key was rejected. Open settings (top right) and check the key." + tag;
   if (status === 429)
-    return "Rate limit reached. The free pool may be busy or today's free quota is used up. Wait a bit and try again.";
+    return "Rate limit reached. The free pool may be busy or today's free quota is used up. Wait a bit and try again." + tag;
   if (status === 404)
-    return "The model was not found on the API. The free model may have changed — check malibu.tech/console.";
+    return "The model was not found on the API. The free model may have changed — check malibu.tech/console." + tag;
   if (status >= 500)
-    return "The API server had a problem. Try again in a minute.";
+    return "The API server had a problem. Try again in a minute." + tag;
   let detail = "";
   try {
     const parsed = JSON.parse(bodyText);
@@ -685,7 +701,10 @@ function friendlyError(status, bodyText, custom) {
 }
 
 function apiMessages() {
-  const msgs = currentMessages().slice(-20);
+  /* Own Kaggle server: send less history. Prompt processing on a T4 is
+     the slow part, and a long history is what pushes a reply past the
+     tunnel's patience. Malibu keeps the longer memory. */
+  const msgs = currentMessages().slice(getApiConfig().custom ? -10 : -20);
   let lastUser = -1;
   msgs.forEach((m, i) => { if (m.role === "user") lastUser = i; });
   return msgs.map((m, i) => {
@@ -701,22 +720,56 @@ function apiMessages() {
     return { role: m.role, content: m.content };
   });
 }
+/* Errors are thrown as {kind:"http",status,body} | {kind:"network",message}
+   | {kind:"timeout",seconds} | {kind:"bad-response",status}.
+   A user Stop stays a plain AbortError so it is never shown as a failure. */
+function networkError(err) {
+  return { kind: "network", message: (err && err.message) || "Failed to fetch" };
+}
+
 async function callApi(stream, signal) {
   const cfg = getApiConfig();
   const headers = { "Content-Type": "application/json" };
   if (cfg.key) headers["Authorization"] = "Bearer " + cfg.key;
-  return fetch(cfg.base + "/chat/completions", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ model: cfg.model, messages: apiMessages(), stream: !!stream }),
-    signal,
-  });
+  try {
+    return await fetch(cfg.base + "/chat/completions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: cfg.model, messages: apiMessages(), stream: !!stream }),
+      signal,
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    throw networkError(err);
+  }
+}
+
+/* Run fn(signal) with a hard timeout, while still honouring the user's
+   Stop button (outerSignal). Timeout and Stop stay distinguishable. */
+async function withTimeout(outerSignal, timeoutMs, fn) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onOuterAbort = () => controller.abort();
+  if (outerSignal) {
+    if (outerSignal.aborted) controller.abort();
+    else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  try {
+    return await fn(controller.signal);
+  } catch (err) {
+    if (timedOut) throw { kind: "timeout", seconds: Math.round(timeoutMs / 1000) };
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
+  }
 }
 
 async function streamReply(contentEl, signal, onDelta) {
   const res = await callApi(true, signal);
-  if (!res.ok) throw { status: res.status, body: await res.text().catch(() => "") };
-  if (!res.body || !res.body.getReader) throw { status: 0, body: "no-stream" };
+  if (!res.ok) throw { kind: "http", status: res.status, body: await res.text().catch(() => "") };
+  if (!res.body || !res.body.getReader) throw { kind: "bad-response", status: res.status };
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -729,7 +782,14 @@ async function streamReply(contentEl, signal, onDelta) {
     scrollToBottom(false);
   };
   for (;;) {
-    const { done, value } = await reader.read();
+    let chunk;
+    try {
+      chunk = await reader.read();
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      throw networkError(err);
+    }
+    const { done, value } = chunk;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
@@ -754,11 +814,22 @@ async function streamReply(contentEl, signal, onDelta) {
   return full;
 }
 
-async function plainReply(signal) {
-  const res = await callApi(false, signal);
-  if (!res.ok) throw { status: res.status, body: await res.text().catch(() => "") };
-  const json = await res.json();
-  return (json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content) || "";
+async function plainReply(signal, timeoutMs) {
+  return withTimeout(signal, timeoutMs || PLAIN_TIMEOUT_MS, async (sig) => {
+    const res = await callApi(false, sig);
+    if (!res.ok) throw { kind: "http", status: res.status, body: await res.text().catch(() => "") };
+    let json;
+    try {
+      json = await res.json();
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      throw { kind: "bad-response", status: res.status };
+    }
+    if (json && json.error) {
+      throw { kind: "http", status: res.status, body: JSON.stringify(json) };
+    }
+    return (json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content) || "";
+  });
 }
 
 /* Generate a reply for the current chat (last message must be the user's). */
@@ -772,22 +843,50 @@ async function generate() {
 
   const row = addTransientRow("assistant");
   const contentEl = row.querySelector(".msg-content");
-  contentEl.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
+  const cfg = getApiConfig();
+  const showWaiting = () => {
+    contentEl.innerHTML =
+      '<span class="typing"><span></span><span></span><span></span></span>' +
+      (cfg.custom ? '<div class="wait-note"></div>' : "");
+  };
+  showWaiting();
   scrollToBottom(true);
+
+  /* Own-server replies arrive all at once and can take a minute on a T4.
+     A counting wait note proves the page is alive, not stuck. */
+  let waitTimer = null;
+  if (cfg.custom) {
+    const started = Date.now();
+    const tick = () => {
+      const note = contentEl.querySelector(".wait-note");
+      if (!note) return;
+      const secs = Math.round((Date.now() - started) / 1000);
+      note.textContent = secs < 8
+        ? "Waiting for your server…"
+        : "Waiting for your server… " + secs + "s. Slow replies can take a minute or two — keep this page open.";
+    };
+    tick();
+    waitTimer = setInterval(tick, 1000);
+  }
 
   let reply = "";
   let partialRaw = "";
   try {
-    try {
-      reply = await streamReply(contentEl, abortController.signal, (full) => { partialRaw = full; });
-    } catch (err) {
-      if (err && err.name === "AbortError") throw err;
-      /* network failure (server down / wrong URL / CORS): retrying the same
-         address without streaming will fail the same way — report at once */
-      if (err && err.name === "TypeError") throw err;
-      if (err && (err.status === 401 || err.status === 403 || err.status === 429)) throw err;
-      contentEl.innerHTML = '<span class="typing"><span></span><span></span><span></span></span>';
-      reply = await plainReply(abortController.signal);
+    if (cfg.custom) {
+      /* Plain request only — no SSE through the quick tunnel (see
+         CUSTOM_TIMEOUT_MS). Generous 180s timeout; Stop still works. */
+      reply = await plainReply(abortController.signal, CUSTOM_TIMEOUT_MS);
+    } else {
+      try {
+        reply = await streamReply(contentEl, abortController.signal, (full) => { partialRaw = full; });
+      } catch (err) {
+        if (err && err.name === "AbortError") throw err;
+        if (err && err.kind === "http" &&
+            (err.status === 401 || err.status === 403 || err.status === 429)) throw err;
+        /* stream cut (network/tunnel) or odd response: one plain retry */
+        showWaiting();
+        reply = await plainReply(abortController.signal, PLAIN_TIMEOUT_MS);
+      }
     }
     if (!reply.trim()) reply = "(The model sent an empty reply. Try again.)";
     else if (!splitThink(reply).answer.trim())
@@ -809,18 +908,34 @@ async function generate() {
       }
       toast("Stopped.");
     } else {
-      const custom = getApiConfig().custom;
-      const msg = err && typeof err.status === "number" && err.status > 0
-        ? friendlyError(err.status, err.body || "", custom)
-        : custom
-          ? "Could not reach your server. Check Kaggle notebook is running and Server URL is correct."
-          : "Could not reach the API. Check your internet connection and try again.";
+      const custom = cfg.custom;
+      let msg;
+      if (err && err.kind === "http") {
+        msg = friendlyError(err.status, err.body || "", custom);
+      } else if (err && err.kind === "timeout") {
+        msg = custom
+          ? "Your server took too long to reply (over " + err.seconds + " seconds). " +
+            "It may still be generating — wait a bit, then tap Retry. " +
+            "Thinking OFF and a new chat reply much faster."
+          : "The API took too long to reply (over " + err.seconds + " seconds). Try again.";
+      } else if (err && err.kind === "bad-response") {
+        msg = "The server answered but the reply could not be read (HTTP " +
+          (err.status || "?") + "). Tap Retry.";
+      } else {
+        /* network: fetch itself failed — server down, wrong/old tunnel URL,
+           CORS, or the tunnel dropped the connection mid-reply */
+        msg = custom
+          ? "Could not reach your server (network error). Check the Kaggle notebook " +
+            "is still running and the Server URL in settings is the fresh tunnel link, then tap Retry."
+          : "Could not reach the API (network error). Check your internet connection and try again.";
+      }
       const errRow = addTransientRow("error");
       errRow.querySelector(".msg-content").innerHTML = renderMarkdown(msg);
       errRow.querySelector(".msg-actions").innerHTML =
         '<button class="action-btn" data-action="retry">' + ICON.regen + "<span>Retry</span></button>";
     }
   } finally {
+    if (waitTimer) clearInterval(waitTimer);
     generating = false;
     abortController = null;
     stopBtn.hidden = true;
